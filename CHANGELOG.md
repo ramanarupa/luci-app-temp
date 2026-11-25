@@ -5,6 +5,59 @@ All notable changes to **luci-app-temp** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.0] — 2026-11-25
+
+### Added
+- **External (pushed) sensors**, e.g. a battery-powered Shelly H&T that sleeps
+  between reports and therefore cannot be polled:
+  - `/www/cgi-bin/luci-temp-push` — CGI receiver,
+    `GET ?t=<°C>&rh=<%RH>&batt=<%>`. Each parameter is optional; a missing
+    one keeps its previous value. Values must contain only `[0-9.-]` (which
+    also rejects newlines), be a plain decimal and be in range
+    (−60…125 °C, 0…100 %). The sender is identified by **source IP**, which
+    must match an `ext_sensor` section in `/etc/config/luci_temp`. Everything
+    else gets 403, so the endpoint is inert on routers without such sections.
+    Reports less than 30 s after a point (one wake-up: separate temperature
+    and humidity webhooks plus the wake-up poll) merge into it, keeping its
+    time. Writers are serialized with a blocking `flock` (busybox has no
+    `-w`), each writes a per-process temp file, and only well-formed lines
+    are kept. Rejected requests go to syslog (`logread -e luci-temp-push`)
+    with control characters replaced; 403s are logged at most once a
+    minute.
+  - History is kept in RAM (`/tmp/luci-temp/<section>.hist`, 48 h; cleared
+    on reboot).
+  - Backend: `getData` gains `external[]` (last values, report time,
+    `stale_after`) and `now` (router clock); new method
+    **`getHistory {id}`** → `{ temp: [[ts, °C]…], rh: [[ts, %]…] }`.
+    Both skip malformed lines, so one bad line cannot break the JSON.
+    The method list changed, so restart rpcd after upgrading.
+  - Widget: per sensor a temperature row and a humidity row, each with a
+    **24 h step-line sparkline** (min/max labels, tooltip with report count),
+    current value, battery level (orange < 20 %, red < 10 %) and
+    "updated N ago" (orange ⚠ when older than `stale_after`, default 3 h).
+    History is re-fetched only when a new report arrives. A failed fetch
+    keeps the shown graph and retries after 60 s.
+  - Requires uhttpd (LuCI on nginx does not run `/cgi-bin/*` as CGI) and
+    a plain-HTTP listener without `redirect_https` (Shelly does not follow
+    the redirect).
+  - **Wake-up poll** (`/etc/init.d/luci-temp-wake` + `/usr/libexec/luci-temp-wake`,
+    procd, respawn): Shelly webhooks fire only on a change ≥ 0.5 °C / 5 %RH, so
+    a stable room would produce no reports for hours, and a dead battery would
+    look the same as a steady temperature. But every wake-up starts with a DHCP
+    exchange. The service follows `logread -f -e DHCPACK`, and on an ACK for a
+    sensor's `mac` it reads `/rpc/Shelly.GetStatus` while the device is awake.
+    The point goes through the same receiver. The result is at least one point
+    per wake (≤ 2 h for a Shelly H&T) and an honest "stale" warning. It runs
+    only if an `ext_sensor` has `mac` + `poll 'shelly'`.
+- ACL: `luci.temp` → `getHistory`.
+
+### Changed
+- `luci.temp` and `luci-temp-push` are now tracked with mode 755.
+
+### Fixed
+- An RPC error (a status number) no longer replaces the last good data, so
+  the widget no longer blanks to "No temperature sensors found".
+
 ## [1.0.1] — 2026-07-05
 
 ### Fixed

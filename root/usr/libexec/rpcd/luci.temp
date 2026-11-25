@@ -2,6 +2,53 @@
 # luci-app-temp — rpcd backend exposing temperature/fan sensors as ubus object "luci.temp"
 
 . /usr/share/libubox/jshn.sh
+. /lib/functions.sh
+
+# History of externally pushed sensors, written by /www/cgi-bin/luci-temp-push:
+# one line per report, "<unix-time> <temp|-> <rh|-> <batt|->"
+EXT_DIR=/tmp/luci-temp
+
+add_ext_sensor() {
+	local sid="$1" name stale last
+	config_get name "$sid" name "$sid"
+	config_get stale "$sid" stale_after 10800
+	case "$stale" in ''|*[!0-9]*) stale=10800 ;; esac
+
+	json_add_object ""
+	json_add_string id "$sid"
+	json_add_string name "$name"
+	json_add_int stale_after "$stale"
+	# last well-formed line (the receiver writes only such lines; be defensive)
+	last=$(awk 'NF == 4 && $1 ~ /^[0-9]+$/ { l = $0 } END { print l }' "$EXT_DIR/$sid.hist" 2>/dev/null)
+	if [ -n "$last" ]; then
+		set -f
+		set -- $last
+		set +f
+		json_add_int ts "$1"
+		# strings, not doubles: jshn would print 23.1 as 23.100000000000001
+		[ -n "$2" ] && [ "$2" != "-" ] && json_add_string temp "$2"
+		[ -n "$3" ] && [ "$3" != "-" ] && json_add_string rh "$3"
+		[ -n "$4" ] && [ "$4" != "-" ] && json_add_string battery "$4"
+	fi
+	json_close_object
+}
+
+get_history() {
+	local input id f
+	read -r input
+	json_load "$input" 2>/dev/null
+	json_get_var id id
+	case "$id" in
+		''|*[!A-Za-z0-9_]*) echo '{ "temp": [], "rh": [] }'; return ;;
+	esac
+	f="$EXT_DIR/$id.hist"
+	[ -s "$f" ] || { echo '{ "temp": [], "rh": [] }'; return; }
+	# emit only strictly numeric fields, so one bad line can't break the JSON
+	awk 'NF == 4 && $1 ~ /^[0-9]+$/ {
+		if ($2 ~ /^-?[0-9]+(\.[0-9]+)?$/) t = t (t == "" ? "" : ",") "[" $1 "," $2 "]"
+		if ($3 ~ /^-?[0-9]+(\.[0-9]+)?$/) h = h (h == "" ? "" : ",") "[" $1 "," $3 "]"
+	} END { printf "{ \"temp\": [%s], \"rh\": [%s] }\n", t, h }' "$f"
+}
 
 get_data() {
 	json_init
@@ -98,18 +145,30 @@ get_data() {
 	done
 	json_close_array
 
+	# Externally pushed sensors ("ext_sensor" sections in /etc/config/luci_temp)
+	json_add_array external
+	config_load luci_temp
+	config_foreach add_ext_sensor ext_sensor
+	json_close_array
+
+	# router clock, so the UI computes report age independent of the browser
+	json_add_int now "$(date +%s)"
+
 	json_dump
 }
 
 case "$1" in
 	list)
-		echo '{ "getData": {} }'
+		echo '{ "getData": {}, "getHistory": { "id": "str" } }'
 	;;
 	call)
 		case "$2" in
 			getData)
 				read -r _input 2>/dev/null
 				get_data
+			;;
+			getHistory)
+				get_history
 			;;
 			*)
 				echo '{}'

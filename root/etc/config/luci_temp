@@ -2,3 +2,10 @@ config settings 'settings'
 	option poll_interval '5'
 	option warn_temp '60'
 	option crit_temp '75'
+
+# External sensor pushing its readings to /cgi-bin/luci-temp-push
+# (accepted only from this IP; see README). Example for a Shelly H&T:
+#config ext_sensor 'shelly_ht'
+#	option name 'Shelly H&T'
+#	option ip '192.168.1.50'
+#	option stale_after '10800'

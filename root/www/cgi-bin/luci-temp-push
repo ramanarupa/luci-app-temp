@@ -1,0 +1,120 @@
+#!/bin/sh
+# luci-app-temp — receiver for readings pushed by external sensors, e.g. a
+# Shelly H&T webhook:
+#
+#   GET /cgi-bin/luci-temp-push?t=<°C>&rh=<%RH>&batt=<%>
+#
+# Every parameter is optional; one that is missing (or not a plain number in
+# range) keeps its previous value. The sender is identified by its source IP,
+# which must equal the "ip" option of an "ext_sensor" section in
+# /etc/config/luci_temp. Anything else gets 403, so on a router without such
+# sections this endpoint accepts nothing. Also called locally by
+# /usr/libexec/luci-temp-wake (REMOTE_ADDR/QUERY_STRING set in the env).
+#
+# Readings are kept in RAM, one line per report, in
+# /tmp/luci-temp/<section>.hist:  "<unix-time> <temp|-> <rh|-> <batt|->"
+
+. /lib/functions.sh
+
+DIR=/tmp/luci-temp
+KEEP=172800	# seconds of history kept (the widget draws the last 24 h)
+MERGE=30	# reports within this many seconds of a point (one wake-up) merge into it
+
+reply() {
+	printf 'Status: %s\r\nContent-Type: text/plain\r\n\r\n%s\n' "$1" "$2"
+	exit 0
+}
+
+# syslog: at most 200 bytes of the query, control/odd characters replaced
+log() {
+	logger -t luci-temp-push "$1 from $REMOTE_ADDR: $(printf '%.200s' "$QUERY_STRING" | tr -c 'A-Za-z0-9=&.%_+-' '?')"
+}
+
+# plain decimal (no leading zeros, up to 6 decimals) within [$2, $3]
+num() {
+	case "$1" in ''|*[!0-9.-]*) return 1 ;; esac	# also rejects newlines
+	printf '%s' "$1" | grep -qE '^-?(0|[1-9][0-9]{0,2})(\.[0-9]{1,6})?$' || return 1
+	awk -v v="$1" -v lo="$2" -v hi="$3" 'BEGIN { exit !(v + 0 >= lo && v + 0 <= hi) }'
+}
+
+mkdir -p "$DIR"
+
+sid=
+match_sender() {
+	local ip
+	config_get ip "$1" ip
+	[ -n "$ip" ] && [ "$ip" = "$REMOTE_ADDR" ] && sid=$1
+}
+config_load luci_temp
+config_foreach match_sender ext_sensor
+
+if [ -z "$sid" ]; then
+	# any LAN host (or a web page in a LAN browser) can hit this:
+	# log a 403 at most once a minute
+	now=$(date +%s)
+	last=$(cat "$DIR/.403" 2>/dev/null)
+	case "$last" in ''|*[!0-9]*) last=0 ;; esac
+	if [ $((now - last)) -ge 60 ]; then
+		echo "$now" > "$DIR/.403"
+		log '403 Forbidden (further 403s muted for 60 s)'
+	fi
+	reply '403 Forbidden' 'unknown sender'
+fi
+
+t=; rh=; batt=
+set -f
+IFS='&'
+for kv in $QUERY_STRING; do
+	case "$kv" in
+		t=*)    t=${kv#t=} ;;
+		rh=*)   rh=${kv#rh=} ;;
+		batt=*) batt=${kv#batt=} ;;
+	esac
+done
+unset IFS
+set +f
+
+num "$t" -60 125 || t=
+num "$rh" 0 100 || rh=
+num "$batt" 0 100 || batt=
+if [ -z "$t$rh$batt" ]; then
+	log '400 Bad Request'
+	reply '400 Bad Request' 'no valid t/rh/batt'
+fi
+
+f=$DIR/$sid.hist
+tmp=$f.new.$$
+[ -f "$f" ] || : > "$f"
+
+# A Shelly fires one webhook per event (temperature, humidity) on the same
+# wake-up, and luci-temp-wake polls it at the same moment: serialize writers
+# so no update is lost. (busybox flock has no -w; holders only run one awk.)
+exec 9> "$DIR/.lock"
+flock 9 || reply '503 Service Unavailable' 'lock failed'
+
+awk -v now="$(date +%s)" -v keep="$KEEP" -v merge="$MERGE" \
+    -v t="$t" -v rh="$rh" -v b="$batt" '
+	# only well-formed lines; anything else (a partial write etc.) is dropped
+	NF == 4 && $1 ~ /^[0-9]+$/ &&
+	$2 ~ /^(-|-?[0-9]+(\.[0-9]+)?)$/ &&
+	$3 ~ /^(-|-?[0-9]+(\.[0-9]+)?)$/ &&
+	$4 ~ /^(-|-?[0-9]+(\.[0-9]+)?)$/ {
+		n++; ts[n] = $1 + 0; row[n] = $0; lt = $2; lr = $3; lb = $4
+	}
+	END {
+		if (t == "")  t  = (n ? lt : "-")
+		if (rh == "") rh = (n ? lr : "-")
+		if (b == "")  b  = (n ? lb : "-")
+		at = now
+		if (n && now - ts[n] < merge) {
+			at = ts[n]	# same wake-up: replace that point, keep its time
+			n--
+		}
+		for (i = 1; i <= n; i++)
+			if (ts[i] >= now - keep)
+				print row[i]
+		print at, t, rh, b
+	}' "$f" > "$tmp" && [ -s "$tmp" ] && mv "$tmp" "$f"
+rm -f "$tmp"
+
+reply '200 OK' 'ok'

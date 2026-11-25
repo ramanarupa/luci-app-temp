@@ -1,0 +1,63 @@
+#!/bin/sh
+# luci-app-temp — wake-up poll for sleeping sensors.
+#
+# A battery Shelly H&T deep-sleeps: it wakes every ~2 h (or when a reading
+# changes) and sends webhooks only when a reading changes past its threshold.
+# In a stable room the history would stay empty for hours, and nothing would
+# tell a dead battery apart from a steady temperature. But every wake-up
+# starts with a DHCP exchange, which dnsmasq logs. On a DHCPACK for a
+# sensor's MAC this script reads the sensor's status while it is still awake.
+# The point goes through the same receiver as the webhooks
+# (/www/cgi-bin/luci-temp-push), so it is validated and merged the same way.
+#
+# Used options of "ext_sensor" sections in /etc/config/luci_temp:
+#   ip, mac, poll 'shelly'  (Shelly Gen2+/Gen3 RPC: /rpc/Shelly.GetStatus)
+
+. /lib/functions.sh
+
+PUSH=/www/cgi-bin/luci-temp-push
+SENSORS=	# space-separated "mac=ip"
+
+add_sensor() {
+	local mac ip poll
+	config_get mac "$1" mac
+	config_get ip "$1" ip
+	config_get poll "$1" poll
+	[ "$poll" = shelly ] && [ -n "$mac" ] && [ -n "$ip" ] || return 0
+	SENSORS="$SENSORS $(echo "$mac" | tr 'A-F' 'a-f')=$ip"
+}
+config_load luci_temp
+config_foreach add_sensor ext_sensor
+[ -n "$SENSORS" ] || exit 0
+
+poll_shelly() {
+	local ip="$1" i json t rh b
+	# the sensor may still be bringing its HTTP server up right after DHCP
+	for i in 1 2 3 4; do
+		json=$(curl -sf -m 2 "http://$ip/rpc/Shelly.GetStatus") && [ -n "$json" ] && break
+		json=
+		sleep 1
+	done
+	if [ -z "$json" ]; then
+		logger -t luci-temp-wake "$ip woke up (DHCP) but did not answer Shelly.GetStatus"
+		return
+	fi
+	t=$(jsonfilter -s "$json" -e '@["temperature:0"].tC' 2>/dev/null)
+	rh=$(jsonfilter -s "$json" -e '@["humidity:0"].rh' 2>/dev/null)
+	b=$(jsonfilter -s "$json" -e '@["devicepower:0"].battery.percent' 2>/dev/null)
+	if [ -z "$t$rh$b" ]; then
+		logger -t luci-temp-wake "$ip: no temperature/humidity/battery in Shelly.GetStatus"
+		return
+	fi
+	REMOTE_ADDR=$ip QUERY_STRING="t=$t&rh=$rh&batt=$b" "$PUSH" > /dev/null
+}
+
+# "… dnsmasq-dhcp[1]: DHCPACK(br-lan) 192.168.1.50 aa:bb:cc:dd:ee:ff shellyhtg3-…"
+# (logread -f follows new messages only; it does not replay the buffer)
+logread -f -e 'DHCPACK' | while read -r line; do
+	for s in $SENSORS; do
+		case "$line" in
+			*" ${s%%=*} "*|*" ${s%%=*}") poll_shelly "${s#*=}" ;;
+		esac
+	done
+done

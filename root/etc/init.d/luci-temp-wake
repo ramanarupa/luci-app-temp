@@ -1,0 +1,31 @@
+#!/bin/sh /etc/rc.common
+# luci-app-temp — poll sleeping sensors when they wake up (DHCP); see
+# /usr/libexec/luci-temp-wake. Runs only if some ext_sensor has "poll" set.
+
+START=99
+USE_PROCD=1
+
+has_poll=
+
+check_poll() {
+	local poll mac
+	config_get poll "$1" poll
+	config_get mac "$1" mac
+	[ -n "$poll" ] && [ -n "$mac" ] && has_poll=1
+}
+
+start_service() {
+	config_load luci_temp
+	config_foreach check_poll ext_sensor
+	[ -n "$has_poll" ] || return 0
+
+	procd_open_instance
+	procd_set_param command /usr/libexec/luci-temp-wake
+	procd_set_param respawn 3600 5 0
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+service_triggers() {
+	procd_add_reload_trigger luci_temp
+}

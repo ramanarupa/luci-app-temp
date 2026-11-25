@@ -3,7 +3,7 @@
 		"description": "Grant access to temperature sensors (luci-app-temp)",
 		"read": {
 			"ubus": {
-				"luci.temp": [ "getData" ]
+				"luci.temp": [ "getData", "getHistory" ]
 			},
 			"uci": [ "luci_temp" ]
 		},
