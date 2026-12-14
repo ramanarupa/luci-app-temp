@@ -5,6 +5,25 @@ All notable changes to **luci-app-temp** are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.1.1] — 2026-12-14
+
+### Fixed
+- **`luci-temp-wake` left orphan processes on every stop/restart.** It ran
+  `logread -f | while …` as a foreground pipeline. procd signals only the
+  main shell, and procd gives the service no process group of its own. A shell
+  that waits for a foreground pipeline runs its trap only after the pipeline
+  ends, which `logread -f` never does. So both halves kept running with
+  ppid 1 and polled the sensor in parallel with the new instance. Now
+  `logread` and the reader loop are background jobs joined by a FIFO
+  (`/var/run/luci-temp-wake.fifo`). The main shell only `wait`s, and its
+  TERM trap kills both by PID. If either side ends by itself (e.g. logd
+  restarted), the other is stopped too and procd respawns the service.
+- **Sensor changes in `/etc/config/luci_temp` were not picked up.** The
+  reload trigger was a no-op: procd restarts an instance only when its
+  parameters change, and the command line never does. The instance now
+  declares `file /etc/config/luci_temp`, so a config change restarts it.
+  This includes the ⚙ settings, which is harmless now.
+
 ## [1.1.0] — 2026-11-25
 
 ### Added

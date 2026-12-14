@@ -185,7 +185,9 @@ accepts them at `/cgi-bin/luci-temp-push` and the widget shows them.
    /etc/init.d/luci-temp-wake start               # no-op if no sensor has mac+poll
    ```
 
-   It needs dnsmasq to log DHCP (the default; `quietdhcp` must stay off).
+   It needs dnsmasq to log DHCP (the default; `quietdhcp` must stay off). The
+   service restarts by itself when `/etc/config/luci_temp` changes, so a new or
+   edited sensor needs no manual restart.
 
 Requirements: LuCI served by **uhttpd**, which runs `/cgi-bin/*` as CGI
 (nginx-based LuCI does not). The webhook must also reach plain HTTP: with

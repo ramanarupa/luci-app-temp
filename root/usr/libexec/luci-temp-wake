@@ -53,11 +53,40 @@ poll_shelly() {
 }
 
 # "… dnsmasq-dhcp[1]: DHCPACK(br-lan) 192.168.1.50 aa:bb:cc:dd:ee:ff shellyhtg3-…"
-# (logread -f follows new messages only; it does not replay the buffer)
-logread -f -e 'DHCPACK' | while read -r line; do
-	for s in $SENSORS; do
-		case "$line" in
-			*" ${s%%=*} "*|*" ${s%%=*}") poll_shelly "${s#*=}" ;;
-		esac
+handle_acks() {
+	local line s
+	while read -r line; do
+		for s in $SENSORS; do
+			case "$line" in
+				*" ${s%%=*} "*|*" ${s%%=*}") poll_shelly "${s#*=}" ;;
+			esac
+		done
 	done
-done
+}
+
+# logread and the reader loop are two background jobs joined by a FIFO; this
+# shell only waits and, on stop, kills both by PID. A plain
+# "logread -f | while …" outlived the service: procd signals only this shell
+# (no process group of its own, so "kill 0" is not an option), and a shell
+# waiting for a foreground pipeline runs its trap only after the pipeline ends,
+# which "logread -f" never does. "wait" is interrupted by a trapped signal.
+FIFO=/var/run/luci-temp-wake.fifo
+LOGREAD= READER=
+cleanup() {
+	kill $LOGREAD $READER 2>/dev/null
+	rm -f "$FIFO"
+}
+trap 'cleanup; exit 0' TERM INT HUP
+
+rm -f "$FIFO"
+mkfifo -m 600 "$FIFO" || exit 1
+# (logread -f follows new messages only; it does not replay the buffer)
+logread -f -e 'DHCPACK' > "$FIFO" &
+LOGREAD=$!
+handle_acks < "$FIFO" &
+READER=$!
+wait
+# One side ended by itself (e.g. logd restarted): stop the other one too and
+# exit, so that procd respawns the service.
+cleanup
+exit 1
